@@ -16,7 +16,10 @@ teensy_loader_cli: teensy_loader_cli.c
 
 
 else ifeq ($(OS), WINDOWS)
-CC ?= i586-mingw32msvc-gcc
+# MinGW-w64. Not "CC ?=": make gives CC a value of its own (cc), so that would never apply.
+ifeq ($(origin CC), default)
+CC = x86_64-w64-mingw32-gcc
+endif
 CFLAGS ?= -O2 -Wall
 teensy_loader_cli.exe: teensy_loader_cli.c
 	$(CC) $(CFLAGS) -s -DUSE_WIN32 -o teensy_loader_cli.exe teensy_loader_cli.c -lhid -lsetupapi -lcfgmgr32

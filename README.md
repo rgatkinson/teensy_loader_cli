@@ -38,7 +38,12 @@ And it fixes:
 - `-h`, in the usage but not taken (PaulStoffregen#26);
 - the hint to press the "reset button": a Teensy has a program button (PaulStoffregen#78);
 - on Windows, `timeGetTime()`, which needed the winmm library, replaced by `GetTickCount()`
-  (PaulStoffregen#70).
+  (PaulStoffregen#70);
+- `make OS=WINDOWS`, which needed the original MinGW, long gone; it now builds with MinGW-w64
+  (`x86_64-w64-mingw32-gcc`, or another named with `CC=`).
+
+Its version is PJRC's version it is based on, then `+rgatkinson.` and its own release number:
+`2.3+rgatkinson.1`.
 
 Numbers such as PaulStoffregen#80 are the issues and pull requests on
 [PaulStoffregen/teensy_loader_cli](https://github.com/PaulStoffregen/teensy_loader_cli) that

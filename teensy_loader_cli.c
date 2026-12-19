@@ -36,7 +36,8 @@
 #include <unistd.h>
 #endif
 
-#define LOADER_VERSION "2.3"
+// PJRC's version this fork is based on, then "+rgatkinson." and the fork's own release number
+#define LOADER_VERSION "2.3+rgatkinson.1"
 #define LOADER_VERSION_NOTE "github.com/rgatkinson/teensy_loader_cli: --serial, --timeout, soft reboot on Windows"
 
 void usage(const char *err)
@@ -397,8 +398,13 @@ int soft_reboot(void)
 #include <windows.h>
 #include <setupapi.h>
 #include <cfgmgr32.h>
+// initguid.h first, so that devguid.h defines GUID_DEVCLASS_PORTS here rather than only
+// declaring it: MinGW-w64 has no library that defines it, and the link then fails
+#include <initguid.h>
 #include <devguid.h>
-#if defined(_MSC_VER)
+// MSVC and MinGW-w64 (whose headers, through windows.h, define __MINGW64_VERSION_MAJOR) have
+// hidsdi.h with the other headers; the original MinGW (mingw.org) had it in ddk/
+#if defined(_MSC_VER) || defined(__MINGW64_VERSION_MAJOR)
 #include <hidsdi.h>
 #else
 #include <ddk/hidsdi.h>
