@@ -1,3 +1,8 @@
 teensy_loader_cli
 teensy_loader_cli.exe*
 *.swp
+# Visual Studio (teensy_loader_cli.sln)
+/.vs/
+/bin/
+/obj/
+*.vcxproj.user

@@ -31,19 +31,26 @@
 #include <stdint.h>
 #include <stdarg.h>
 #include <string.h>
+#include <time.h>
+#if !defined(_MSC_VER)
 #include <unistd.h>
+#endif
 
 void usage(const char *err)
 {
 	if(err != NULL) fprintf(stderr, "%s\n\n", err);
 	fprintf(stderr,
-		"Usage: teensy_loader_cli --mcu=<MCU> [-w] [-h] [-n] [-b] [-v] <file.hex>\n"
+		"Usage: teensy_loader_cli --mcu=<MCU> [--serial=<n>] [--timeout=<s>] [-w] [-h] [-n] [-b] [-v] <file.hex>\n"
 		"\t-w : Wait for device to appear\n"
 		"\t-r : Use hard reboot if device not online\n"
 		"\t-s : Use soft reboot if device not online (Teensy 3.x & 4.x)\n"
 		"\t-n : No reboot after programming\n"
 		"\t-b : Boot only, do not program\n"
 		"\t-v : Verbose output\n"
+		"\t--serial=<n> : Only the Teensy with this serial number, as the Teensy\n"
+		"\t               Loader shows it (Windows only; tested with Teensy 4.1)\n"
+		"\t--timeout=<s> : With -w, give up after this many seconds (default: never)\n"
+		"\nWith more than one Teensy in its bootloader, --serial must name one.\n"
 		"\nUse `teensy_loader_cli --list-mcus` to list supported MCUs.\n"
 		"\nFor more information, please visit:\n"
 		"http://www.pjrc.com/teensy/loader_cli.html\n");
@@ -79,6 +86,8 @@ int verbose = 0;
 int boot_only = 0;
 int code_size = 0, block_size = 0;
 const char *filename=NULL;
+unsigned long serial_number = 0;	// --serial: 0 for none
+double wait_timeout = 0;		// --timeout, in seconds: 0 for none
 
 
 /****************************************************************/
@@ -93,6 +102,7 @@ int main(int argc, char **argv)
 	int num, addr, r, write_size;
 
 	int block_count=0, waited=0;
+	time_t wait_began = 0;
 
 	// parse command line arguments
 	parse_options(argc, argv);
@@ -102,7 +112,13 @@ int main(int argc, char **argv)
 	if (!code_size) {
 		usage("MCU type must be specified");
 	}
-	printf_verbose("Teensy Loader, Command Line, Version 2.3\n");
+	#if !defined(USE_WIN32)
+	if (serial_number) {
+		die("--serial is supported only on Windows");
+	}
+	#endif
+	printf_verbose("Teensy Loader, Command Line, Version 2.3, with --serial and --timeout (github.com/rgatkinson/teensy_loader_cli)\n");
+	if (serial_number) printf_verbose("Teensy with serial number %lu\n", serial_number);
 
 	if (block_size == 512 || block_size == 1024) {
 		write_size = block_size + 64;
@@ -140,6 +156,11 @@ int main(int argc, char **argv)
 			printf_verbose("Waiting for Teensy device...\n");
 			printf_verbose(" (hint: press the reset button)\n");
 			waited = 1;
+			wait_began = time(NULL);
+		}
+		// time() counts whole seconds: ">" so that the wait is never shorter than asked
+		if (wait_timeout > 0 && difftime(time(NULL), wait_began) > wait_timeout) {
+			die("The Teensy did not appear in its bootloader within %g s", wait_timeout);
 		}
 		delay(0.25);
 	}
@@ -370,10 +391,36 @@ int soft_reboot(void)
 // http://msdn.microsoft.com/en-us/library/ms790932.aspx
 #include <windows.h>
 #include <setupapi.h>
+#include <cfgmgr32.h>
+#include <devguid.h>
+#if defined(_MSC_VER)
+#include <hidsdi.h>
+#else
 #include <ddk/hidsdi.h>
 #include <ddk/hidclass.h>
+#endif
 
-HANDLE open_usb_device(int vid, int pid)
+// The serial number a bootloader (HalfKay) reports: hexadecimal, eight digits, on
+// Teensy 4.1 (00208404 for 2130948). 0 if it reports none, or one in another form.
+static unsigned long halfkay_serial(HANDLE h)
+{
+	wchar_t text[64];
+	wchar_t *end;
+	unsigned long n;
+
+	memset(text, 0, sizeof(text));
+	if (!HidD_GetSerialNumberString(h, text, sizeof(text) - sizeof(wchar_t))) return 0;
+	if (text[0] == 0) return 0;
+	n = wcstoul(text, &end, 16);
+	if (*end != 0) return 0;
+	return n;
+}
+
+// Open the HID device with these USB IDs. With serial 0, the first found; otherwise the one
+// whose bootloader reports that serial number (halfkay_serial()). If count is not NULL, it
+// is set to the number of devices with these USB IDs, so that a caller can tell whether
+// the first was the only one.
+HANDLE open_usb_device_serial(int vid, int pid, unsigned long serial, int *count)
 {
 	GUID guid;
 	HDEVINFO info;
@@ -381,19 +428,17 @@ HANDLE open_usb_device(int vid, int pid)
 	SP_DEVICE_INTERFACE_DATA iface;
 	SP_DEVICE_INTERFACE_DETAIL_DATA *details;
 	HIDD_ATTRIBUTES attrib;
-	HANDLE h;
+	HANDLE h, found = NULL;
 	BOOL ret;
 
+	if (count) *count = 0;
 	HidD_GetHidGuid(&guid);
 	info = SetupDiGetClassDevs(&guid, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
 	if (info == INVALID_HANDLE_VALUE) return NULL;
 	for (index=0; 1 ;index++) {
 		iface.cbSize = sizeof(SP_DEVICE_INTERFACE_DATA);
 		ret = SetupDiEnumDeviceInterfaces(info, NULL, &guid, index, &iface);
-		if (!ret) {
-			SetupDiDestroyDeviceInfoList(info);
-			break;
-		}
+		if (!ret) break;
 		SetupDiGetInterfaceDeviceDetail(info, &iface, NULL, 0, &required_size, NULL);
 		details = (SP_DEVICE_INTERFACE_DETAIL_DATA *)malloc(required_size);
 		if (details == NULL) continue;
@@ -420,10 +465,21 @@ HANDLE open_usb_device(int vid, int pid)
 			CloseHandle(h);
 			continue;
 		}
-		SetupDiDestroyDeviceInfoList(info);
-		return h;
+		if (count) (*count)++;
+		if (found == NULL && (serial == 0 || halfkay_serial(h) == serial)) {
+			found = h;
+			if (count == NULL) break;
+		} else {
+			CloseHandle(h);
+		}
 	}
-	return NULL;
+	SetupDiDestroyDeviceInfoList(info);
+	return found;
+}
+
+HANDLE open_usb_device(int vid, int pid)
+{
+	return open_usb_device_serial(vid, pid, 0, NULL);
 }
 
 int write_usb_device(HANDLE h, void *buf, int len, int timeout)
@@ -433,12 +489,14 @@ int write_usb_device(HANDLE h, void *buf, int len, int timeout)
 	OVERLAPPED ov;
 	DWORD n, r;
 
-	if (len > sizeof(tmpbuf) - 1) return 0;
+	if (len < 0 || len > (int)sizeof(tmpbuf) - 1) return 0;
 	if (event == NULL) {
 		event = CreateEvent(NULL, TRUE, TRUE, NULL);
 		if (!event) return 0;
 	}
-	ResetEvent(&event);
+	// The event itself, not its address, as this once had: ResetEvent() then failed, and the
+	// event, created signalled, stayed signalled, so the wait below did not wait
+	ResetEvent(event);
 	memset(&ov, 0, sizeof(ov));
 	ov.hEvent = event;
 	tmpbuf[0] = 0;
@@ -470,10 +528,20 @@ void print_win32_err(void)
 
 static HANDLE win32_teensy_handle = NULL;
 
+// The Teensy in its bootloader to program: the one --serial names, or else the only one. With
+// several in their bootloaders and none named, none: programming the first found could
+// program a Teensy that somebody else is about to program.
 int teensy_open(void)
 {
+	int count = 0;
+
 	teensy_close();
-	win32_teensy_handle = open_usb_device(0x16C0, 0x0478);
+	win32_teensy_handle = open_usb_device_serial(0x16C0, 0x0478, serial_number, &count);
+	if (win32_teensy_handle && serial_number == 0 && count > 1) {
+		CloseHandle(win32_teensy_handle);
+		win32_teensy_handle = NULL;
+		die("%d Teensys are in their bootloaders: use --serial to name the one to program", count);
+	}
 	if (win32_teensy_handle) return 1;
 	return 0;
 }
@@ -515,10 +583,141 @@ int hard_reboot(void)
 	return r;
 }
 
+// Whether a Teensy running firmware, which reports usb_serial over USB, is the one with this
+// serial number. PJRC's core reports a serial number below 10,000,000 multiplied by ten
+// (usb_init_serialnumber(), cores/teensy4/usb.c).
+static int running_serial_matches(const char *usb_serial, unsigned long serial)
+{
+	char *end;
+	unsigned long n = strtoul(usb_serial, &end, 10);
+
+	if (*usb_serial == 0 || *end != 0) return 0;
+	return n == serial || (serial < 10000000UL && n == serial * 10);
+}
+
+// The COM port ("COM4") of the Teensy to restart: the one --serial names, or else the only
+// Teensy with a serial port. A port is a device of the Ports class with PJRC's vendor ID: the
+// Teensy itself, or one of its interfaces (&MI_ in the ID), whose parent is the Teensy; the
+// serial number is the last part of the Teensy's device instance ID.
+static int find_teensy_com_port(char *port, DWORD port_size)
+{
+	HDEVINFO info;
+	SP_DEVINFO_DATA dev;
+	DWORD index;
+	int count = 0;
+	char id[512], owner[512], name[32];
+
+	info = SetupDiGetClassDevs(&GUID_DEVCLASS_PORTS, NULL, NULL, DIGCF_PRESENT);
+	if (info == INVALID_HANDLE_VALUE) return 0;
+	for (index = 0; ; index++) {
+		DEVINST parent;
+		HKEY key;
+		DWORD type, size;
+		const char *serial;
+
+		dev.cbSize = sizeof(dev);
+		if (!SetupDiEnumDeviceInfo(info, index, &dev)) break;
+		if (!SetupDiGetDeviceInstanceIdA(info, &dev, id, sizeof(id), NULL)) continue;
+		if (_strnicmp(id, "USB\\VID_16C0&", 13) != 0) continue;
+		strcpy_s(owner, sizeof(owner), id);
+		if (strstr(id, "&MI_") != NULL) {
+			if (CM_Get_Parent(&parent, dev.DevInst, 0) != CR_SUCCESS) continue;
+			if (CM_Get_Device_IDA(parent, owner, sizeof(owner), 0) != CR_SUCCESS) continue;
+		}
+		serial = strrchr(owner, '\\');
+		if (serial == NULL) continue;
+		serial++;
+		if (serial_number != 0 && !running_serial_matches(serial, serial_number)) continue;
+		key = SetupDiOpenDevRegKey(info, &dev, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ);
+		if (key == INVALID_HANDLE_VALUE) continue;
+		size = sizeof(name) - 1;
+		memset(name, 0, sizeof(name));
+		if (RegQueryValueExA(key, "PortName", NULL, &type, (LPBYTE)name, &size) == ERROR_SUCCESS && type == REG_SZ) {
+			if (count == 0) strcpy_s(port, port_size, name);
+			count++;
+		}
+		RegCloseKey(key);
+	}
+	SetupDiDestroyDeviceInfoList(info);
+	if (count > 1) {
+		printf("Soft reboot: %d Teensy serial ports: use --serial to name the Teensy\n", count);
+		return 0;
+	}
+	return count == 1;
+}
+
+struct soft_reboot_request {
+	char path[48];
+	DWORD error;
+	int done;
+};
+
+// Ask for 134 baud: PJRC's core then restarts the Teensy into its bootloader (usb.c). On a
+// thread of its own, as a Teensy that does not answer leaves SetCommState() waiting in the
+// driver for about two minutes.
+static DWORD WINAPI soft_reboot_thread(LPVOID context)
+{
+	struct soft_reboot_request *request = (struct soft_reboot_request *)context;
+	HANDLE h;
+	DCB dcb;
+
+	h = CreateFileA(request->path, GENERIC_READ|GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+	if (h == INVALID_HANDLE_VALUE) {
+		request->error = GetLastError();
+		return 0;
+	}
+	memset(&dcb, 0, sizeof(dcb));
+	dcb.DCBlength = sizeof(dcb);
+	if (GetCommState(h, &dcb)) {
+		dcb.BaudRate = 134;
+		if (SetCommState(h, &dcb)) {
+			request->done = 1;
+		} else {
+			request->error = GetLastError();
+		}
+	} else {
+		request->error = GetLastError();
+	}
+	CloseHandle(h);
+	return 0;
+}
+
 int soft_reboot(void)
 {
-	printf("Soft reboot is not implemented for Win32\n");
-	return 0;
+	char port[32];
+	static struct soft_reboot_request request;	// static: the thread may outlive this call
+	HANDLE thread;
+
+	if (!find_teensy_com_port(port, sizeof(port))) {
+		printf_verbose("Soft reboot: no serial port found for the Teensy\n");
+		return 0;
+	}
+	memset(&request, 0, sizeof(request));
+	snprintf(request.path, sizeof(request.path), "\\\\.\\%s", port);
+	printf_verbose("Soft reboot: asking %s for 134 baud\n", port);
+	thread = CreateThread(NULL, 0, soft_reboot_thread, &request, 0, NULL);
+	if (thread == NULL) return 0;
+	if (WaitForSingleObject(thread, 5000) == WAIT_TIMEOUT) {
+		CancelSynchronousIo(thread);
+		if (WaitForSingleObject(thread, 2000) == WAIT_TIMEOUT) {
+			// Not cancelled: the thread is left to end with the process
+			printf("Soft reboot: %s did not answer\n", port);
+			return 0;
+		}
+		printf("Soft reboot: %s did not answer\n", port);
+		CloseHandle(thread);
+		return 0;
+	}
+	CloseHandle(thread);
+	if (!request.done) {
+		if (request.error == ERROR_ACCESS_DENIED) {
+			printf("Soft reboot: %s is open in another program\n", port);
+		} else {
+			printf("Soft reboot: %s failed, error %lu\n", port, request.error);
+		}
+		return 0;
+	}
+	return 1;
 }
 
 #endif
@@ -1031,8 +1230,8 @@ int printf_verbose(const char *format, ...)
 
 void delay(double seconds)
 {
-	#ifdef WIN32
-	Sleep(seconds * 1000.0);
+	#if defined(_WIN32)
+	Sleep((DWORD)(seconds * 1000.0));
 	#else
 	usleep(seconds * 1000000.0);
 	#endif
@@ -1048,8 +1247,8 @@ void die(const char *str, ...)
 	exit(1);
 }
 
-#if defined(WIN32)
-#define strcasecmp stricmp
+#if defined(_WIN32)
+#define strcasecmp _stricmp
 #endif
 
 
@@ -1120,6 +1319,27 @@ void read_mcu(char *name)
 }
 
 
+// --serial: a Teensy's serial number, in decimal, as the Teensy Loader shows it
+void read_serial(const char *text)
+{
+	char *end;
+
+	if (text == NULL || *text == 0) usage("--serial needs a serial number");
+	serial_number = strtoul(text, &end, 10);
+	if (*end != 0 || serial_number == 0) usage("--serial needs a serial number, in decimal");
+}
+
+// --timeout: seconds, for -w
+void read_timeout(const char *text)
+{
+	char *end;
+
+	if (text == NULL || *text == 0) usage("--timeout needs a number of seconds");
+	wait_timeout = strtod(text, &end);
+	if (*end != 0 || wait_timeout <= 0) usage("--timeout needs a number of seconds, more than 0");
+}
+
+
 void parse_flag(char *arg)
 {
 	int i;
@@ -1169,6 +1389,8 @@ void parse_options(int argc, char **argv)
 				if(strcasecmp(name, "help") == 0) usage(NULL);
 				else if(strcasecmp(name, "mcu") == 0) read_mcu(val);
 				else if(strcasecmp(name, "list-mcus") == 0) list_mcus();
+				else if(strcasecmp(name, "serial") == 0) read_serial(val);
+				else if(strcasecmp(name, "timeout") == 0) read_timeout(val);
 				else {
 					fprintf(stderr, "Unknown option \"%s\"\n\n", arg);
 					usage(NULL);
