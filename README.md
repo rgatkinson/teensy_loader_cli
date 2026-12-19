@@ -20,9 +20,11 @@ Teensy may be attached to the PC at once, each used by somebody else. It adds, o
 - **With several Teensys in their bootloaders and no `--serial`, it programs none** and says
   so, where it used to program the first it found.
 - **`-s` (soft reboot) works on Windows:** it asks the Teensy's USB serial port for 134 baud,
-  which PJRC's core answers by restarting into the bootloader. With `--serial`, only that
-  Teensy's port; without, only if there is just one. A Teensy that does not answer is given 5
-  s.
+  which PJRC's core answers by restarting into the bootloader. A Teensy whose USB type has no
+  serial port (Raw HID, Keyboard, MIDI and others) it asks instead through the HID interface
+  PJRC's core puts in its place, serial emulation, by sending the request the core answers
+  in the same way (PaulStoffregen#29, PaulStoffregen#67). With `--serial`, only that Teensy;
+  without, only if there is just one. A Teensy that does not answer is given 5 s.
 - **`--timeout=<s>`:** with `-w`, give up after that many seconds, rather than wait for ever.
 - **`--version`:** print the version, needing no file or MCU (PaulStoffregen#90).
 - **A Visual Studio solution,** `teensy_loader_cli.sln`, which builds it with MSVC (below).
@@ -110,7 +112,7 @@ Optional command line parameters:
 
 `-r` : Use hard reboot if device not online. Perform a hard reset using a second Teensy 2.0 running this [rebooter](rebootor) code, with pin C7 connected to the reset pin on your main Teensy. While this requires using a second board, it allows a Makefile to fully automate reprogramming your Teensy. This method is recommended for fully automated usage, such as Travis CI with PlatformIO. No manual button press is required!
 
-`-s` : Use soft reboot (Linux and, in this fork, Windows) if device not online. Perform a soft reset request by searching for any Teensy running USB Serial code built by Teensyduino. A request to reboot is transmitted to the first device found. On Windows, in this fork: to the Teensy `--serial` names, or else to the only one.
+`-s` : Use soft reboot (Linux and, in this fork, Windows) if device not online. Perform a soft reset request by searching for any Teensy running USB Serial code built by Teensyduino. A request to reboot is transmitted to the first device found. On Windows, in this fork: to the Teensy `--serial` names, or else to the only one, through its serial port or, if it has none, its serial emulation.
 
 `--serial=<n>` : (This fork, Windows only.) Program only the Teensy with this serial number, as the Teensy Loader shows it. With more than one Teensy in its bootloader, it must be given.
 

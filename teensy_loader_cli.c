@@ -603,20 +603,50 @@ static int running_serial_matches(const char *usb_serial, unsigned long serial)
 	return n == serial || (serial < 10000000UL && n == serial * 10);
 }
 
-// The COM port ("COM4") of the Teensy to restart: the one --serial names, or else the only
-// Teensy with a serial port. A port is a device of the Ports class with PJRC's vendor ID: the
-// Teensy itself, or one of its interfaces (&MI_ in the ID), whose parent is the Teensy; the
-// serial number is the last part of the Teensy's device instance ID.
-static int find_teensy_com_port(char *port, DWORD port_size)
+// The Teensy to restart, and how to ask it: the first found, and whether there were others.
+// A Teensy running firmware is asked through its serial port, or, if its USB type has none,
+// through the HID interface PJRC's core puts in its place, serial emulation (SEREMU).
+struct soft_reboot_request {
+	char path[512];		// "\\.\COM4", or the device path of the SEREMU interface
+	char name[32];		// for messages: "COM4", or "serial emulation"
+	char serial[64];	// the Teensy's USB serial number
+	int seremu;		// 1: ask through SEREMU; 0: through the serial port
+	int teensys;		// 0: none found; 1: one; more: more than one
+	DWORD error;
+	int done;
+};
+
+// Record a Teensy found by find_teensy(). A Teensy with several serial ports (USB types
+// "Dual Serial" and "Triple Serial") is found once for each, so a port of the Teensy already
+// recorded is not another Teensy.
+static void found_teensy(struct soft_reboot_request *request, const char *path, const char *name,
+	const char *serial, int seremu)
+{
+	if (request->teensys > 0 && strcmp(serial, request->serial) == 0) return;
+	if (request->teensys++ > 0) return;
+	if (strlen(path) >= sizeof(request->path)) {
+		request->teensys--;
+		return;
+	}
+	strcpy_s(request->path, sizeof(request->path), path);
+	strcpy_s(request->name, sizeof(request->name), name);
+	strcpy_s(request->serial, sizeof(request->serial), serial);
+	request->seremu = seremu;
+}
+
+// The serial ports of Teensys running firmware: the Teensy --serial names, or else every
+// Teensy. A port is a device of the Ports class with PJRC's vendor ID: the Teensy itself, or
+// one of its interfaces (&MI_ in the ID), whose parent is the Teensy; the serial number is the
+// last part of the Teensy's device instance ID.
+static void find_teensy_com_ports(struct soft_reboot_request *request)
 {
 	HDEVINFO info;
 	SP_DEVINFO_DATA dev;
 	DWORD index;
-	int count = 0;
-	char id[512], owner[512], name[32];
+	char id[512], owner[512], name[32], path[48];
 
 	info = SetupDiGetClassDevs(&GUID_DEVCLASS_PORTS, NULL, NULL, DIGCF_PRESENT);
-	if (info == INVALID_HANDLE_VALUE) return 0;
+	if (info == INVALID_HANDLE_VALUE) return;
 	for (index = 0; ; index++) {
 		DEVINST parent;
 		HKEY key;
@@ -641,37 +671,99 @@ static int find_teensy_com_port(char *port, DWORD port_size)
 		size = sizeof(name) - 1;
 		memset(name, 0, sizeof(name));
 		if (RegQueryValueExA(key, "PortName", NULL, &type, (LPBYTE)name, &size) == ERROR_SUCCESS && type == REG_SZ) {
-			if (count == 0) strcpy_s(port, port_size, name);
-			count++;
+			snprintf(path, sizeof(path), "\\\\.\\%s", name);
+			found_teensy(request, path, name, serial, 0);
 		}
 		RegCloseKey(key);
 	}
 	SetupDiDestroyDeviceInfoList(info);
-	if (count > 1) {
-		printf("Soft reboot: %d Teensy serial ports: use --serial to name the Teensy\n", count);
-		return 0;
-	}
-	return count == 1;
 }
 
-struct soft_reboot_request {
-	char path[48];
-	DWORD error;
-	int done;
-};
+// The SEREMU interfaces of Teensys running firmware: the Teensy --serial names, or else every
+// Teensy. SEREMU is the HID top-level collection with usage page 0xFFC9 and usage 4
+// (seremu_report_desc, cores/teensy4/usb_desc.c); the bootloader's has usage page 0xFF9C.
+static void find_teensy_seremu(struct soft_reboot_request *request)
+{
+	GUID guid;
+	HDEVINFO info;
+	DWORD index, required_size;
+	SP_DEVICE_INTERFACE_DATA iface;
+	SP_DEVICE_INTERFACE_DETAIL_DATA_A *details;
 
-// Ask for 134 baud: PJRC's core then restarts the Teensy into its bootloader (usb.c). On a
-// thread of its own, as a Teensy that does not answer leaves SetCommState() waiting in the
-// driver for about two minutes.
+	HidD_GetHidGuid(&guid);
+	info = SetupDiGetClassDevs(&guid, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+	if (info == INVALID_HANDLE_VALUE) return;
+	for (index = 0; ; index++) {
+		HANDLE h;
+		HIDD_ATTRIBUTES attrib;
+		PHIDP_PREPARSED_DATA preparsed;
+		HIDP_CAPS caps;
+		wchar_t wide[64];
+		char serial[64];
+		int is_seremu;
+
+		iface.cbSize = sizeof(iface);
+		if (!SetupDiEnumDeviceInterfaces(info, NULL, &guid, index, &iface)) break;
+		SetupDiGetDeviceInterfaceDetailA(info, &iface, NULL, 0, &required_size, NULL);
+		details = (SP_DEVICE_INTERFACE_DETAIL_DATA_A *)malloc(required_size);
+		if (details == NULL) continue;
+		memset(details, 0, required_size);
+		details->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_A);
+		if (!SetupDiGetDeviceInterfaceDetailA(info, &iface, details, required_size, NULL, NULL)) {
+			free(details);
+			continue;
+		}
+		// No access asked for: enough for the attributes, the capabilities and the serial number
+		h = CreateFileA(details->DevicePath, 0, FILE_SHARE_READ|FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+		if (h == INVALID_HANDLE_VALUE) {
+			free(details);
+			continue;
+		}
+		is_seremu = 0;
+		attrib.Size = sizeof(attrib);
+		if (HidD_GetAttributes(h, &attrib) && attrib.VendorID == 0x16C0 && attrib.ProductID != 0x0478
+			&& HidD_GetPreparsedData(h, &preparsed)) {
+			if (HidP_GetCaps(preparsed, &caps) == HIDP_STATUS_SUCCESS) {
+				is_seremu = caps.UsagePage == 0xFFC9 && caps.Usage == 0x0004;
+			}
+			HidD_FreePreparsedData(preparsed);
+		}
+		memset(wide, 0, sizeof(wide));
+		if (is_seremu && HidD_GetSerialNumberString(h, wide, sizeof(wide) - sizeof(wchar_t))
+			&& WideCharToMultiByte(CP_ACP, 0, wide, -1, serial, sizeof(serial), NULL, NULL) > 0
+			&& (serial_number == 0 || running_serial_matches(serial, serial_number))) {
+			found_teensy(request, details->DevicePath, "serial emulation", serial, 1);
+		}
+		CloseHandle(h);
+		free(details);
+	}
+	SetupDiDestroyDeviceInfoList(info);
+}
+
+// Ask the Teensy to restart into its bootloader. Through a serial port, by asking for 134
+// baud; through SEREMU, by sending the feature report A9 45 C2 6B. PJRC's core restarts on
+// either (usb.c). On a thread of its own, as a Teensy that does not answer leaves
+// SetCommState() waiting in the driver for about two minutes.
 static DWORD WINAPI soft_reboot_thread(LPVOID context)
 {
 	struct soft_reboot_request *request = (struct soft_reboot_request *)context;
 	HANDLE h;
 	DCB dcb;
+	unsigned char report[5] = { 0, 0xA9, 0x45, 0xC2, 0x6B };	// report ID 0, then the request
 
-	h = CreateFileA(request->path, GENERIC_READ|GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+	h = CreateFileA(request->path, GENERIC_READ|GENERIC_WRITE,
+		request->seremu ? FILE_SHARE_READ|FILE_SHARE_WRITE : 0, NULL, OPEN_EXISTING, 0, NULL);
 	if (h == INVALID_HANDLE_VALUE) {
 		request->error = GetLastError();
+		return 0;
+	}
+	if (request->seremu) {
+		if (HidD_SetFeature(h, report, sizeof(report))) {
+			request->done = 1;
+		} else {
+			request->error = GetLastError();
+		}
+		CloseHandle(h);
 		return 0;
 	}
 	memset(&dcb, 0, sizeof(dcb));
@@ -692,36 +784,44 @@ static DWORD WINAPI soft_reboot_thread(LPVOID context)
 
 int soft_reboot(void)
 {
-	char port[32];
 	static struct soft_reboot_request request;	// static: the thread may outlive this call
 	HANDLE thread;
 
-	if (!find_teensy_com_port(port, sizeof(port))) {
-		printf_verbose("Soft reboot: no serial port found for the Teensy\n");
+	memset(&request, 0, sizeof(request));
+	find_teensy_com_ports(&request);
+	find_teensy_seremu(&request);
+	if (request.teensys == 0) {
+		printf_verbose("Soft reboot: no serial port or serial emulation found for the Teensy\n");
 		return 0;
 	}
-	memset(&request, 0, sizeof(request));
-	snprintf(request.path, sizeof(request.path), "\\\\.\\%s", port);
-	printf_verbose("Soft reboot: asking %s for 134 baud\n", port);
+	if (request.teensys > 1) {
+		printf("Soft reboot: more than one Teensy found: use --serial to name the Teensy\n");
+		return 0;
+	}
+	if (request.seremu) {
+		printf_verbose("Soft reboot: asking the Teensy through its serial emulation\n");
+	} else {
+		printf_verbose("Soft reboot: asking %s for 134 baud\n", request.name);
+	}
 	thread = CreateThread(NULL, 0, soft_reboot_thread, &request, 0, NULL);
 	if (thread == NULL) return 0;
 	if (WaitForSingleObject(thread, 5000) == WAIT_TIMEOUT) {
 		CancelSynchronousIo(thread);
 		if (WaitForSingleObject(thread, 2000) == WAIT_TIMEOUT) {
 			// Not cancelled: the thread is left to end with the process
-			printf("Soft reboot: %s did not answer\n", port);
+			printf("Soft reboot: %s did not answer\n", request.name);
 			return 0;
 		}
-		printf("Soft reboot: %s did not answer\n", port);
+		printf("Soft reboot: %s did not answer\n", request.name);
 		CloseHandle(thread);
 		return 0;
 	}
 	CloseHandle(thread);
 	if (!request.done) {
 		if (request.error == ERROR_ACCESS_DENIED) {
-			printf("Soft reboot: %s is open in another program\n", port);
+			printf("Soft reboot: %s is open in another program\n", request.name);
 		} else {
-			printf("Soft reboot: %s failed, error %lu\n", port, request.error);
+			printf("Soft reboot: %s failed, error %lu\n", request.name, request.error);
 		}
 		return 0;
 	}
