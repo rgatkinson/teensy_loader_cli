@@ -24,10 +24,23 @@ Teensy may be attached to the PC at once, each used by somebody else. It adds, o
   Teensy's port; without, only if there is just one. A Teensy that does not answer is given 5
   s.
 - **`--timeout=<s>`:** with `-w`, give up after that many seconds, rather than wait for ever.
+- **`--version`:** print the version, needing no file or MCU (PaulStoffregen#90).
 - **A Visual Studio solution,** `teensy_loader_cli.sln`, which builds it with MSVC (below).
 
-And it fixes, on Windows, a call to `ResetEvent()` with the address of the event rather than
-the event, after which the waits for each write did not wait.
+And it fixes:
+- on Windows, a call to `ResetEvent()` with the address of the event rather than the event,
+  after which the waits for each write did not wait;
+- extended address records (types 2 and 4) in the `.hex` with a bad checksum, or that could
+  not be read, which were passed over, so that the data after them was programmed at the wrong
+  address; they are now errors, as a bad data record is (PaulStoffregen#80);
+- `-h`, in the usage but not taken (PaulStoffregen#26);
+- the hint to press the "reset button": a Teensy has a program button (PaulStoffregen#78);
+- on Windows, `timeGetTime()`, which needed the winmm library, replaced by `GetTickCount()`
+  (PaulStoffregen#70).
+
+Numbers such as PaulStoffregen#80 are the issues and pull requests on
+[PaulStoffregen/teensy_loader_cli](https://github.com/PaulStoffregen/teensy_loader_cli) that
+each change answers.
 
 Why not PJRC's graphical Teensy Loader: it programs *any* Teensy that enters its bootloader
 with the last `.hex` it was given, whichever Teensy the upload named (seen with two Teensy 4.1s,
@@ -102,6 +115,8 @@ Optional command line parameters:
 `--serial=<n>` : (This fork, Windows only.) Program only the Teensy with this serial number, as the Teensy Loader shows it. With more than one Teensy in its bootloader, it must be given.
 
 `--timeout=<s>` : (This fork.) With `-w`, give up after this many seconds.
+
+`--version` : (This fork.) Print the version, and stop.
 
 `-n` : No reboot after programming. After programming the hex file, do not reboot. HalfKay remains running. This option may be useful if you wish to program the code but do not intend for it to run until the Teensy is installed inside a system with its I/O pins connected.
 

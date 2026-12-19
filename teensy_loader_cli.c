@@ -36,6 +36,9 @@
 #include <unistd.h>
 #endif
 
+#define LOADER_VERSION "2.3"
+#define LOADER_VERSION_NOTE "github.com/rgatkinson/teensy_loader_cli: --serial, --timeout, soft reboot on Windows"
+
 void usage(const char *err)
 {
 	if(err != NULL) fprintf(stderr, "%s\n\n", err);
@@ -50,6 +53,7 @@ void usage(const char *err)
 		"\t--serial=<n> : Only the Teensy with this serial number, as the Teensy\n"
 		"\t               Loader shows it (Windows only; tested with Teensy 4.1)\n"
 		"\t--timeout=<s> : With -w, give up after this many seconds (default: never)\n"
+		"\t--version : Print the version, and stop\n"
 		"\nWith more than one Teensy in its bootloader, --serial must name one.\n"
 		"\nUse `teensy_loader_cli --list-mcus` to list supported MCUs.\n"
 		"\nFor more information, please visit:\n"
@@ -117,7 +121,7 @@ int main(int argc, char **argv)
 		die("--serial is supported only on Windows");
 	}
 	#endif
-	printf_verbose("Teensy Loader, Command Line, Version 2.3, with --serial and --timeout (github.com/rgatkinson/teensy_loader_cli)\n");
+	printf_verbose("Teensy Loader, Command Line, Version " LOADER_VERSION " (" LOADER_VERSION_NOTE ")\n");
 	if (serial_number) printf_verbose("Teensy with serial number %lu\n", serial_number);
 
 	if (block_size == 512 || block_size == 1024) {
@@ -154,7 +158,8 @@ int main(int argc, char **argv)
 		if (!wait_for_device_to_appear) die("Unable to open device (hint: try -w option)\n");
 		if (!waited) {
 			printf_verbose("Waiting for Teensy device...\n");
-			printf_verbose(" (hint: press the reset button)\n");
+			// A Teensy has a program button, not a reset button (PaulStoffregen#78)
+			printf_verbose(" (hint: press the program button)\n");
 			waited = 1;
 			wait_began = time(NULL);
 		}
@@ -553,13 +558,16 @@ int teensy_write(void *buf, int len, double timeout)
 
 	if (!win32_teensy_handle) return 0;
 	total = (uint32_t)(timeout * 1000.0);
-	begin = timeGetTime();
+	// GetTickCount(), in the kernel, in place of timeGetTime(), which needed winmm
+	// (PaulStoffregen#70). Both count milliseconds and wrap at 2^32, which the unsigned
+	// subtractions allow for.
+	begin = GetTickCount();
 	now = begin;
 	do {
 		r = write_usb_device(win32_teensy_handle, buf, len, total - (now - begin));
 		if (r > 0) return 1;
 		Sleep(10);
-		now = timeGetTime();
+		now = GetTickCount();
 	} while (now - begin < total);
 	return 0;
 }
@@ -1118,21 +1126,24 @@ parse_hex_line(char *line)
 			end_record_seen = 1;
 			return 1;
 		}
+		// An extended address record that cannot be read, or whose checksum is wrong, is an
+		// error, as a data record's is: it used to be passed over (returning 1), and the data
+		// after it was then programmed at the wrong address (PaulStoffregen#80)
 		if (code == 2 && len == 2) {
-			if (!sscanf(ptr, "%04x", &i)) return 1;
+			if (sscanf(ptr, "%04x", &i) != 1) return 0;
 			ptr += 4;
 			sum += ((i >> 8) & 255) + (i & 255);
-			if (!sscanf(ptr, "%02x", &cksum)) return 1;
-			if (((sum & 255) + (cksum & 255)) & 255) return 1;
+			if (sscanf(ptr, "%02x", &cksum) != 1) return 0;
+			if (((sum & 255) + (cksum & 255)) & 255) return 0;
 			extended_addr = i << 4;
 			//printf("ext addr = %05X\n", extended_addr);
 		}
 		if (code == 4 && len == 2) {
-			if (!sscanf(ptr, "%04x", &i)) return 1;
+			if (sscanf(ptr, "%04x", &i) != 1) return 0;
 			ptr += 4;
 			sum += ((i >> 8) & 255) + (i & 255);
-			if (!sscanf(ptr, "%02x", &cksum)) return 1;
-			if (((sum & 255) + (cksum & 255)) & 255) return 1;
+			if (sscanf(ptr, "%02x", &cksum) != 1) return 0;
+			if (((sum & 255) + (cksum & 255)) & 255) return 0;
 			extended_addr = i << 16;
 			if (code_size > 1048576 && block_size >= 1024 &&
 			   extended_addr >= 0x60000000 && extended_addr < 0x60000000 + code_size) {
@@ -1345,6 +1356,7 @@ void parse_flag(char *arg)
 	int i;
 	for(i=1; arg[i]; i++) {
 		switch(arg[i]) {
+			case 'h': usage(NULL); break;	// in the usage, but was not taken (PaulStoffregen#26)
 			case 'w': wait_for_device_to_appear = 1; break;
 			case 'r': hard_reboot_device = 1; break;
 			case 's': soft_reboot_device = 1; break;
@@ -1387,6 +1399,11 @@ void parse_options(int argc, char **argv)
 				}
 
 				if(strcasecmp(name, "help") == 0) usage(NULL);
+				else if(strcasecmp(name, "version") == 0) {
+					// Without needing a file or an MCU (PaulStoffregen#90)
+					printf("teensy_loader_cli version " LOADER_VERSION " (" LOADER_VERSION_NOTE ")\n");
+					exit(0);
+				}
 				else if(strcasecmp(name, "mcu") == 0) read_mcu(val);
 				else if(strcasecmp(name, "list-mcus") == 0) list_mcus();
 				else if(strcasecmp(name, "serial") == 0) read_serial(val);
