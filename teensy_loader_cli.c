@@ -37,7 +37,7 @@
 #endif
 
 // PJRC's version this fork is based on, then "+rgatkinson." and the fork's own release number
-#define LOADER_VERSION "2.3+rgatkinson.1"
+#define LOADER_VERSION "2.3+rgatkinson.2"
 #define LOADER_VERSION_NOTE "github.com/rgatkinson/teensy_loader_cli: --serial, --timeout, soft reboot on Windows"
 
 void usage(const char *err)
@@ -620,7 +620,15 @@ struct soft_reboot_request {
 	int teensys;		// 0: none found; 1: one; more: more than one
 	DWORD error;
 	int done;
+	int tries;		// how often the serial port was asked
+	volatile LONG stop;	// set by soft_reboot() as it gives up waiting: ask no more
 };
+// A serial port is asked up to so many times, with a pause between two. A Teensy may fail a
+// request or two at once and answer the next: one that ran at 1008 MHz did, time after time
+// (2026-12-28: errors 995 and 31, and then it restarted). Asked once, it looked hung, and
+// waited for somebody to press its button.
+#define SOFT_REBOOT_TRIES 10
+#define SOFT_REBOOT_PAUSE 200	// ms
 
 // Record a Teensy found by find_teensy(). A Teensy with several serial ports (USB types
 // "Dual Serial" and "Triple Serial") is found once for each, so a port of the Teensy already
@@ -757,13 +765,13 @@ static DWORD WINAPI soft_reboot_thread(LPVOID context)
 	DCB dcb;
 	unsigned char report[5] = { 0, 0xA9, 0x45, 0xC2, 0x6B };	// report ID 0, then the request
 
-	h = CreateFileA(request->path, GENERIC_READ|GENERIC_WRITE,
-		request->seremu ? FILE_SHARE_READ|FILE_SHARE_WRITE : 0, NULL, OPEN_EXISTING, 0, NULL);
-	if (h == INVALID_HANDLE_VALUE) {
-		request->error = GetLastError();
-		return 0;
-	}
 	if (request->seremu) {
+		h = CreateFileA(request->path, GENERIC_READ|GENERIC_WRITE,
+			FILE_SHARE_READ|FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+		if (h == INVALID_HANDLE_VALUE) {
+			request->error = GetLastError();
+			return 0;
+		}
 		if (HidD_SetFeature(h, report, sizeof(report))) {
 			request->done = 1;
 		} else {
@@ -772,19 +780,29 @@ static DWORD WINAPI soft_reboot_thread(LPVOID context)
 		CloseHandle(h);
 		return 0;
 	}
-	memset(&dcb, 0, sizeof(dcb));
-	dcb.DCBlength = sizeof(dcb);
-	if (GetCommState(h, &dcb)) {
-		dcb.BaudRate = 134;
-		if (SetCommState(h, &dcb)) {
-			request->done = 1;
-		} else {
-			request->error = GetLastError();
+	// Again on the same open port, not on one opened anew: opening it is what a Teensy that
+	// fails the first request fails too
+	h = INVALID_HANDLE_VALUE;
+	for (request->tries = 1; ; request->tries++) {
+		if (h == INVALID_HANDLE_VALUE) {
+			h = CreateFileA(request->path, GENERIC_READ|GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
 		}
-	} else {
+		if (h != INVALID_HANDLE_VALUE) {
+			memset(&dcb, 0, sizeof(dcb));
+			dcb.DCBlength = sizeof(dcb);
+			if (GetCommState(h, &dcb)) {
+				dcb.BaudRate = 134;
+				if (SetCommState(h, &dcb)) {
+					request->done = 1;
+					break;
+				}
+			}
+		}
 		request->error = GetLastError();
+		if (request->stop || request->error == ERROR_ACCESS_DENIED || request->tries >= SOFT_REBOOT_TRIES) break;
+		Sleep(SOFT_REBOOT_PAUSE);
 	}
-	CloseHandle(h);
+	if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
 	return 0;
 }
 
@@ -812,6 +830,7 @@ int soft_reboot(void)
 	thread = CreateThread(NULL, 0, soft_reboot_thread, &request, 0, NULL);
 	if (thread == NULL) return 0;
 	if (WaitForSingleObject(thread, 5000) == WAIT_TIMEOUT) {
+		request.stop = 1;
 		CancelSynchronousIo(thread);
 		if (WaitForSingleObject(thread, 2000) == WAIT_TIMEOUT) {
 			// Not cancelled: the thread is left to end with the process
@@ -830,6 +849,9 @@ int soft_reboot(void)
 			printf("Soft reboot: %s failed, error %lu\n", request.name, request.error);
 		}
 		return 0;
+	}
+	if (request.tries > 1) {
+		printf_verbose("Soft reboot: %s answered request %d\n", request.name, request.tries);
 	}
 	return 1;
 }

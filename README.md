@@ -24,7 +24,9 @@ Teensy may be attached to the PC at once, each used by somebody else. It adds, o
   serial port (Raw HID, Keyboard, MIDI and others) it asks instead through the HID interface
   PJRC's core puts in its place, serial emulation, by sending the request the core answers
   in the same way (PaulStoffregen#29, PaulStoffregen#67). With `--serial`, only that Teensy;
-  without, only if there is just one. A Teensy that does not answer is given 5 s.
+  without, only if there is just one. A Teensy that does not answer is given 5 s. One that
+  fails the request at once is asked again, up to ten times in two seconds: a Teensy may drop
+  the first request or two and answer the next.
 - **`--timeout=<s>`:** with `-w`, give up after that many seconds, rather than wait for ever.
 - **`--version`:** print the version, needing no file or MCU (PaulStoffregen#90).
 - **A Visual Studio solution,** `teensy_loader_cli.sln`, which builds it with MSVC (below).
@@ -43,7 +45,7 @@ And it fixes:
   (`x86_64-w64-mingw32-gcc`, or another named with `CC=`).
 
 Its version is PJRC's version it is based on, then `+rgatkinson.` and its own release number:
-`2.3+rgatkinson.1`.
+`2.3+rgatkinson.2`.
 
 Numbers such as PaulStoffregen#80 are the issues and pull requests on
 [PaulStoffregen/teensy_loader_cli](https://github.com/PaulStoffregen/teensy_loader_cli) that
